@@ -1,0 +1,17 @@
+CareSignal Dependency Notes
+===========================
+
+The requirements.txt file specifies the project's Python dependencies.
+
+For reproducible competition evaluation:
+
+1. Use Python 3.11 or a compatible version.
+2. Install dependencies using:
+   pip install -r requirements.txt
+3. Record the actual installed package versions
+   when preparing a final reproducible environment.
+4. Do not claim that dependency versions are fully locked
+   until an exact tested environment has been recorded.
+
+This project does not currently provide a fully pinned
+dependency lockfile.
