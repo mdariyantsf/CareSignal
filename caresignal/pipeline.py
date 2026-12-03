@@ -1,8 +1,13 @@
-"""CareSignal model training, evaluation, and fairness auditing."""
+"""CareSignal: reproducible appointment-support research pipeline.
+
+This module uses scheduling and operational features only.
+It is an educational research prototype, not a clinical tool.
+"""
 
 from __future__ import annotations
 
-from dataclasses import dataclass
+import json
+import math
 from typing import Any
 
 import numpy as np
@@ -15,473 +20,754 @@ from sklearn.metrics import (
     average_precision_score,
     balanced_accuracy_score,
     brier_score_loss,
-    f1_score,
-    precision_score,
-    recall_score,
     roc_auc_score,
 )
 from sklearn.pipeline import Pipeline
 from sklearn.preprocessing import StandardScaler
 
 
-TARGET = "No-show"
+# Exactly five model inputs. Demographic and diagnosis-related
+# columns are deliberately excluded.
+FEATURE_COLUMNS = [
+    "lead_days",
+    "appointment_weekday",
+    "scheduled_weekday",
+    "sms_received",
+    "same_day_booking",
+]
 
 REQUIRED_COLUMNS = [
-    "PatientId",
-    "AppointmentID",
-    "Gender",
     "ScheduledDay",
     "AppointmentDay",
-    "Age",
-    "Neighbourhood",
-    "Scholarship",
-    "Hipertension",
-    "Diabetes",
-    "Alcoholism",
-    "Handcap",
     "SMS_received",
     "No-show",
 ]
 
-MODEL_FEATURES = [
-    "lead_days",
-    "appointment_weekday",
-    "scheduled_weekday",
-    "appointment_month",
-    "age",
-    "scholarship",
-    "hypertension",
-    "diabetes",
-    "alcoholism",
-    "handicap",
-    "sms_received",
-]
+RANDOM_STATE = 42
+TEST_FRACTION = 0.25
 
 
-@dataclass
-class EvaluationResult:
-    """Container for evaluation outputs."""
+def clean_and_engineer(df: pd.DataFrame) -> pd.DataFrame:
+    """Validate and prepare the original appointment CSV."""
 
-    metrics: dict[str, dict[str, float]]
-    predictions: pd.DataFrame
-    models: dict[str, Any]
-    feature_columns: list[str]
-    train_rows: int
-    test_rows: int
-
-
-def validate_dataset(df: pd.DataFrame) -> list[str]:
-    """Return a list of dataset validation errors."""
-    errors: list[str] = []
+    if not isinstance(df, pd.DataFrame):
+        raise TypeError("The uploaded data must be a pandas DataFrame.")
 
     if df.empty:
-        errors.append("The uploaded dataset is empty.")
-        return errors
+        raise ValueError("The uploaded CSV is empty.")
 
-    missing = [column for column in REQUIRED_COLUMNS if column not in df.columns]
+    missing = [
+        column for column in REQUIRED_COLUMNS
+        if column not in df.columns
+    ]
 
     if missing:
-        errors.append(
-            "Missing required columns: " + ", ".join(missing)
+        raise ValueError(
+            "Missing required dataset columns: "
+            + ", ".join(missing)
         )
 
-    if TARGET in df.columns:
-        target_values = set(
-            df[TARGET].dropna().astype(str).str.strip().str.lower()
-        )
-
-        if not target_values.issubset({"yes", "no"}):
-            errors.append(
-                "The No-show column must contain only Yes or No values."
-            )
-
-    return errors
-
-
-def _prepare_dataframe(df: pd.DataFrame) -> pd.DataFrame:
-    """Clean source data and create non-demographic model features."""
     data = df.copy()
 
-    data["ScheduledDay"] = pd.to_datetime(
-        data["ScheduledDay"], errors="coerce", utc=True
+    # Convert dates consistently.
+    data["scheduled_date"] = pd.to_datetime(
+        data["ScheduledDay"],
+        errors="coerce",
+        utc=True,
     )
 
-    data["AppointmentDay"] = pd.to_datetime(
-        data["AppointmentDay"], errors="coerce", utc=True
+    data["appointment_date"] = pd.to_datetime(
+        data["AppointmentDay"],
+        errors="coerce",
+        utc=True,
     )
 
-    data = data.dropna(
-        subset=["ScheduledDay", "AppointmentDay", TARGET]
-    )
-
-    data[TARGET] = (
-        data[TARGET]
+    # Convert the target into binary values:
+    # Yes = 1 (no-show), No = 0 (attended).
+    target = (
+        data["No-show"]
         .astype(str)
         .str.strip()
         .str.lower()
-        .map({"yes": 1, "no": 0})
     )
 
-    data = data.dropna(subset=[TARGET])
-    data[TARGET] = data[TARGET].astype(int)
+    data["no_show"] = target.map({
+        "yes": 1,
+        "no": 0,
+    })
+
+    # Remove rows with invalid dates or target values.
+    data = data.dropna(
+        subset=[
+            "scheduled_date",
+            "appointment_date",
+            "no_show",
+        ]
+    ).copy()
+
+    if data.empty:
+        raise ValueError(
+            "No usable records remain after date and target validation."
+        )
+
+    data["no_show"] = data["no_show"].astype(int)
+
+    # Use calendar-day differences, not hours.
+    scheduled_day = data["scheduled_date"].dt.normalize()
+    appointment_day = data["appointment_date"].dt.normalize()
 
     data["lead_days"] = (
-        data["AppointmentDay"] - data["ScheduledDay"]
+        appointment_day - scheduled_day
     ).dt.total_seconds() / 86400.0
 
-    # Negative lead times are invalid appointment records.
+    # Negative lead times are invalid for this dataset.
     data = data[data["lead_days"] >= 0].copy()
 
+    if data.empty:
+        raise ValueError(
+            "No valid appointments remain after checking booking dates."
+        )
+
     data["appointment_weekday"] = (
-        data["AppointmentDay"].dt.dayofweek
+        data["appointment_date"].dt.dayofweek
     )
 
     data["scheduled_weekday"] = (
-        data["ScheduledDay"].dt.dayofweek
+        data["scheduled_date"].dt.dayofweek
     )
 
-    data["appointment_month"] = (
-        data["AppointmentDay"].dt.month
+    # Same-day booking indicator.
+    data["same_day_booking"] = (
+        data["lead_days"] == 0
+    ).astype(int)
+
+    # SMS is treated as a recorded operational feature.
+    sms = pd.to_numeric(
+        data["SMS_received"],
+        errors="coerce",
     )
 
-    data["age"] = pd.to_numeric(data["Age"], errors="coerce")
+    data["sms_received"] = sms
 
-    # Invalid age values are treated as missing.
+    # Keep only expected binary SMS values.
     data.loc[
-        (data["age"] < 0) | (data["age"] > 120), "age"
+        ~data["sms_received"].isin([0, 1]),
+        "sms_received",
     ] = np.nan
 
-    numeric_mapping = {
-        "scholarship": "Scholarship",
-        "hypertension": "Hipertension",
-        "diabetes": "Diabetes",
-        "alcoholism": "Alcoholism",
-        "handicap": "Handcap",
-        "sms_received": "SMS_received",
-    }
-
-    for new_column, source_column in numeric_mapping.items():
-        data[new_column] = pd.to_numeric(
-            data[source_column], errors="coerce"
+    # Optional demographic columns are retained for auditing only.
+    # They are never included in FEATURE_COLUMNS.
+    if "Age" not in data.columns:
+        data["Age"] = np.nan
+    else:
+        data["Age"] = pd.to_numeric(
+            data["Age"],
+            errors="coerce",
         )
 
-    return data
+    if "Gender" not in data.columns:
+        data["Gender"] = np.nan
+
+    return data.reset_index(drop=True)
 
 
-def chronological_split(
-    data: pd.DataFrame,
-    test_fraction: float = 0.25,
-) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Split data chronologically to reduce temporal leakage."""
-    if not 0.1 <= test_fraction <= 0.5:
-        raise ValueError("test_fraction must be between 0.1 and 0.5.")
+def make_prediction_row(
+    lead_days: float,
+    appointment_weekday: int,
+    scheduled_weekday: int,
+    sms_received: int,
+) -> pd.DataFrame:
+    """Create one valid scheduling-only prediction row."""
 
-    ordered = data.sort_values("AppointmentDay").reset_index(drop=True)
+    if not 0 <= int(appointment_weekday) <= 6:
+        raise ValueError(
+            "Appointment weekday must be between 0 and 6."
+        )
 
-    split_index = int(len(ordered) * (1.0 - test_fraction))
+    if not 0 <= int(scheduled_weekday) <= 6:
+        raise ValueError(
+            "Booking weekday must be between 0 and 6."
+        )
 
-    if split_index <= 0 or split_index >= len(ordered):
-        raise ValueError("Not enough rows for a chronological split.")
+    if float(lead_days) < 0:
+        raise ValueError("Lead days cannot be negative.")
 
-    train = ordered.iloc[:split_index].copy()
-    test = ordered.iloc[split_index:].copy()
+    if int(sms_received) not in (0, 1):
+        raise ValueError("SMS value must be 0 or 1.")
 
-    return train, test
+    lead = float(lead_days)
+
+    row = pd.DataFrame(
+        [
+            {
+                "lead_days": lead,
+                "appointment_weekday": int(
+                    appointment_weekday
+                ),
+                "scheduled_weekday": int(
+                    scheduled_weekday
+                ),
+                "sms_received": int(sms_received),
+                "same_day_booking": int(lead == 0),
+            }
+        ],
+        columns=FEATURE_COLUMNS,
+    )
+
+    return row
 
 
 def _make_models() -> dict[str, Pipeline]:
-    """Create candidate models."""
-    logistic_regression = Pipeline(
+    """Create the two candidate machine-learning models."""
+
+    logistic = Pipeline(
         steps=[
-            ("imputer", SimpleImputer(strategy="median")),
-            ("scaler", StandardScaler()),
             (
-                "model",
+                "imputer",
+                SimpleImputer(strategy="median"),
+            ),
+            (
+                "scaler",
+                StandardScaler(),
+            ),
+            (
+                "classifier",
                 LogisticRegression(
-                    max_iter=1000,
+                    max_iter=1500,
                     class_weight="balanced",
-                    random_state=42,
+                    random_state=RANDOM_STATE,
                 ),
             ),
         ]
     )
 
-    histogram_gradient_boosting = Pipeline(
+    gradient_boosting = Pipeline(
         steps=[
-            ("imputer", SimpleImputer(strategy="median")),
             (
-                "model",
+                "imputer",
+                SimpleImputer(strategy="median"),
+            ),
+            (
+                "classifier",
                 HistGradientBoostingClassifier(
                     max_iter=150,
                     learning_rate=0.08,
                     max_leaf_nodes=15,
                     l2_regularization=1.0,
-                    random_state=42,
+                    random_state=RANDOM_STATE,
                 ),
             ),
         ]
     )
 
     return {
-        "Logistic Regression": logistic_regression,
-        "Histogram Gradient Boosting": histogram_gradient_boosting,
+        "Logistic Regression": logistic,
+        "Histogram Gradient Boosting": gradient_boosting,
     }
+
+
+def _top_fraction_metrics(
+    y_true: np.ndarray,
+    probabilities: np.ndarray,
+    fraction: float = 0.20,
+) -> tuple[float, float]:
+    """Calculate recall and precision in the highest-scored group."""
+
+    if len(y_true) == 0:
+        return 0.0, 0.0
+
+    count = max(
+        1,
+        int(math.ceil(len(y_true) * fraction)),
+    )
+
+    selected_indices = np.argsort(probabilities)[-count:]
+
+    selected_actual = y_true[selected_indices]
+
+    total_positive = int(np.sum(y_true))
+    selected_positive = int(np.sum(selected_actual))
+
+    recall = (
+        selected_positive / total_positive
+        if total_positive > 0
+        else 0.0
+    )
+
+    precision = selected_positive / count
+
+    return float(recall), float(precision)
 
 
 def _calculate_metrics(
     y_true: np.ndarray,
     probabilities: np.ndarray,
 ) -> dict[str, float]:
-    """Calculate classification and calibration metrics."""
-    predictions = (probabilities >= 0.5).astype(int)
+    """Calculate held-out classification and ranking metrics."""
 
-    metrics: dict[str, float] = {
-        "Average Precision": float(
-            average_precision_score(y_true, probabilities)
-        ),
-        "Balanced Accuracy": float(
-            balanced_accuracy_score(y_true, predictions)
-        ),
-        "Precision at 0.5": float(
-            precision_score(
-                y_true, predictions, zero_division=0
-            )
-        ),
-        "Recall at 0.5": float(
-            recall_score(
-                y_true, predictions, zero_division=0
-            )
-        ),
-        "F1 at 0.5": float(
-            f1_score(
-                y_true, predictions, zero_division=0
-            )
-        ),
-        "Brier Score": float(
-            brier_score_loss(y_true, probabilities)
-        ),
-    }
+    probabilities = np.asarray(
+        probabilities,
+        dtype=float,
+    )
+
+    predictions = (
+        probabilities >= 0.5
+    ).astype(int)
+
+    top_recall, top_precision = _top_fraction_metrics(
+        y_true,
+        probabilities,
+    )
 
     if len(np.unique(y_true)) == 2:
-        metrics["ROC-AUC"] = float(
+        roc_auc = float(
             roc_auc_score(y_true, probabilities)
         )
     else:
-        metrics["ROC-AUC"] = float("nan")
+        roc_auc = float("nan")
 
-    return metrics
+    return {
+        "Average Precision": float(
+            average_precision_score(
+                y_true,
+                probabilities,
+            )
+        ),
+        "ROC-AUC": roc_auc,
+        "Balanced Accuracy": float(
+            balanced_accuracy_score(
+                y_true,
+                predictions,
+            )
+        ),
+        "Brier Score": float(
+            brier_score_loss(
+                y_true,
+                probabilities,
+            )
+        ),
+        "Recall @ top 20%": top_recall,
+        "Precision @ top 20%": top_precision,
+        "Test no-show prevalence": float(
+            np.mean(y_true)
+        ),
+    }
 
 
-def evaluate_models(
-    df: pd.DataFrame,
-    test_fraction: float = 0.25,
-) -> EvaluationResult:
-    """Train candidate models and evaluate them on held-out data."""
-    errors = validate_dataset(df)
+def _chronological_split(
+    data: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Hold out the latest 25% of unique appointment dates."""
 
-    if errors:
-        raise ValueError(" ".join(errors))
+    unique_dates = np.sort(
+        data["appointment_date"].dropna().unique()
+    )
 
-    data = _prepare_dataframe(df)
+    if len(unique_dates) < 4:
+        raise ValueError(
+            "At least four distinct appointment dates are "
+            "required for chronological evaluation."
+        )
+
+    split_position = int(
+        len(unique_dates) * (1.0 - TEST_FRACTION)
+    )
+
+    split_position = max(
+        1,
+        min(split_position, len(unique_dates) - 1),
+    )
+
+    split_date = unique_dates[split_position]
+
+    train = data[
+        data["appointment_date"] < split_date
+    ].copy()
+
+    test = data[
+        data["appointment_date"] >= split_date
+    ].copy()
+
+    if train.empty or test.empty:
+        raise ValueError(
+            "The chronological split produced an empty partition."
+        )
+
+    if train["no_show"].nunique() < 2:
+        raise ValueError(
+            "Training data must contain both attendance classes."
+        )
+
+    if test["no_show"].nunique() < 2:
+        raise ValueError(
+            "The held-out test data must contain both attendance classes."
+        )
+
+    return train, test
+
+
+def build_and_evaluate(
+    clean: pd.DataFrame,
+) -> dict[str, Any]:
+    """Train, compare, and evaluate models on a chronological holdout."""
+
+    required_clean_columns = (
+        FEATURE_COLUMNS
+        + ["no_show", "appointment_date"]
+    )
+
+    missing = [
+        column for column in required_clean_columns
+        if column not in clean.columns
+    ]
+
+    if missing:
+        raise ValueError(
+            "The cleaned dataset is missing columns: "
+            + ", ".join(missing)
+        )
+
+    data = clean.copy()
+
+    data["appointment_date"] = pd.to_datetime(
+        data["appointment_date"],
+        errors="coerce",
+        utc=True,
+    )
+
+    data = data.dropna(
+        subset=[
+            "appointment_date",
+            "no_show",
+        ]
+    ).copy()
 
     if len(data) < 100:
         raise ValueError(
-            "At least 100 valid records are required for evaluation."
+            "At least 100 valid appointment records are required."
         )
 
-    train, test = chronological_split(
-        data, test_fraction=test_fraction
-    )
+    data["no_show"] = data["no_show"].astype(int)
 
-    if train[TARGET].nunique() < 2:
+    if not set(data["no_show"].unique()).issubset({0, 1}):
         raise ValueError(
-            "Training data must contain both No-show classes."
+            "The no_show target must contain only 0 and 1."
         )
 
-    if test[TARGET].nunique() < 2:
-        raise ValueError(
-            "Test data must contain both No-show classes."
-        )
+    train, test = _chronological_split(data)
 
-    X_train = train[MODEL_FEATURES]
-    y_train = train[TARGET].to_numpy()
+    X_train = train[FEATURE_COLUMNS]
+    y_train = train["no_show"].to_numpy()
 
-    X_test = test[MODEL_FEATURES]
-    y_test = test[TARGET].to_numpy()
+    X_test = test[FEATURE_COLUMNS]
+    y_test = test["no_show"].to_numpy()
 
     models = _make_models()
 
-    model_metrics: dict[str, dict[str, float]] = {}
-    predictions = pd.DataFrame(
+    metric_rows: list[dict[str, Any]] = []
+    model_probabilities: dict[str, np.ndarray] = {}
+
+    # Historical-rate baseline.
+    baseline_rate = float(np.mean(y_train))
+
+    baseline_probabilities = np.full(
+        len(y_test),
+        baseline_rate,
+        dtype=float,
+    )
+
+    baseline_metrics = _calculate_metrics(
+        y_test,
+        baseline_probabilities,
+    )
+
+    metric_rows.append(
         {
-            "actual_no_show": y_test,
-            "appointment_day": test["AppointmentDay"].astype(str),
+            "Model": "Historical Rate Baseline",
+            **baseline_metrics,
         }
     )
 
-    # Historical-rate baseline: predict the no-show rate
-    # observed in the training set for every test record.
-    baseline_probability = float(np.mean(y_train))
-
-    baseline_probabilities = np.full(
-        len(y_test), baseline_probability
-    )
-
-    model_metrics["Historical Rate Baseline"] = (
-        _calculate_metrics(y_test, baseline_probabilities)
-    )
-
-    predictions["baseline_probability"] = baseline_probabilities
-
+    # Fit and evaluate the two candidate models.
     for model_name, model in models.items():
         model.fit(X_train, y_train)
 
-        probabilities = model.predict_proba(X_test)[:, 1]
+        probabilities = model.predict_proba(
+            X_test
+        )[:, 1]
 
-        model_metrics[model_name] = _calculate_metrics(
-            y_test, probabilities
+        model_probabilities[model_name] = probabilities
+
+        metric_rows.append(
+            {
+                "Model": model_name,
+                **_calculate_metrics(
+                    y_test,
+                    probabilities,
+                ),
+            }
         )
 
-        predictions[
-            model_name.lower().replace(" ", "_")
-        ] = probabilities
+    metrics = pd.DataFrame(metric_rows)
 
-    return EvaluationResult(
-        metrics=model_metrics,
-        predictions=predictions,
-        models=models,
-        feature_columns=MODEL_FEATURES.copy(),
-        train_rows=len(train),
-        test_rows=len(test),
+    # Select the best candidate by Average Precision.
+    # The baseline is a comparator, not a trained candidate.
+    candidate_metrics = metrics[
+        metrics["Model"].isin(models.keys())
+    ]
+
+    best_model_name = str(
+        candidate_metrics.sort_values(
+            "Average Precision",
+            ascending=False,
+        ).iloc[0]["Model"]
     )
 
+    best_probabilities = model_probabilities[
+        best_model_name
+    ]
 
-def subgroup_audit(
-    df: pd.DataFrame,
-    predictions: pd.DataFrame,
-    model_column: str,
-) -> pd.DataFrame:
-    """Post-hoc audit of model outcomes across demographic groups.
+    # Retain the exact held-out records for subgroup auditing.
+    test_frame = test.reset_index(drop=True).copy()
 
-    Gender and age are used for auditing only. They are not
-    included in the model's training feature list.
-    """
-    data = _prepare_dataframe(df)
+    test_start = str(
+        test_frame["appointment_date"].min().date()
+    )
 
-    if len(data) != len(predictions):
-        raise ValueError(
-            "Dataset and prediction rows do not match. "
-            "Audit requires the exact held-out records."
-        )
+    test_end = str(
+        test_frame["appointment_date"].max().date()
+    )
 
-    if model_column not in predictions.columns:
-        raise ValueError(
-            f"Prediction column '{model_column}' not found."
-        )
+    # Make the report portable and JSON-compatible.
+    report_metrics = []
 
-    probabilities = predictions[model_column].to_numpy()
-    actual = predictions["actual_no_show"].to_numpy()
-    predicted = (probabilities >= 0.5).astype(int)
+    for row in metric_rows:
+        safe_row = {}
 
-    audit_data = data.copy()
-    audit_data["actual_no_show"] = actual
-    audit_data["predicted_no_show"] = predicted
+        for key, value in row.items():
+            if isinstance(value, (np.integer,)):
+                value = int(value)
+            elif isinstance(value, (np.floating, float)):
+                value = (
+                    float(value)
+                    if np.isfinite(value)
+                    else None
+                )
 
-    audit_data["age_group"] = pd.cut(
-        audit_data["age"],
-        bins=[-1, 17, 29, 44, 59, 120],
-        labels=[
-            "0-17",
-            "18-29",
-            "30-44",
-            "45-59",
-            "60+",
+            safe_row[key] = value
+
+        report_metrics.append(safe_row)
+
+    report = {
+        "project": "CareSignal",
+        "evaluation_type": "Chronological holdout",
+        "test_fraction": TEST_FRACTION,
+        "random_state": RANDOM_STATE,
+        "feature_columns": FEATURE_COLUMNS,
+        "train_size": int(len(train)),
+        "test_size": int(len(test)),
+        "test_start": test_start,
+        "test_end": test_end,
+        "best_model_by_average_precision": best_model_name,
+        "metrics": report_metrics,
+        "limitations": [
+            "Retrospective evaluation only.",
+            "Not clinically validated.",
+            "Not validated for Bangladesh.",
+            "Must not be used to deny or delay healthcare.",
+            "Historical associations do not establish causation.",
         ],
+    }
+
+    return {
+        "metrics": metrics,
+        "models": models,
+        "best_model_name": best_model_name,
+        "test_frame": test_frame,
+        "test_probabilities": best_probabilities,
+        "train_size": int(len(train)),
+        "test_size": int(len(test)),
+        "test_start": test_start,
+        "test_end": test_end,
+        "report": json.dumps(
+            report,
+            indent=2,
+            ensure_ascii=False,
+        ),
+    }
+
+
+def audit_groups(
+    test_frame: pd.DataFrame,
+    probabilities: np.ndarray,
+) -> pd.DataFrame:
+    """Perform descriptive, post-hoc subgroup checks.
+
+    Age and gender are used only for auditing.
+    They are not model inputs and do not determine access to care.
+    """
+
+    if len(test_frame) != len(probabilities):
+        raise ValueError(
+            "The number of predictions must match the test records."
+        )
+
+    if "no_show" not in test_frame.columns:
+        raise ValueError(
+            "The test frame must contain the no_show target."
+        )
+
+    probabilities = np.asarray(
+        probabilities,
+        dtype=float,
     )
+
+    predicted = (
+        probabilities >= 0.5
+    ).astype(int)
+
+    audit_data = test_frame.copy()
+
+    audit_data["predicted_no_show"] = predicted
 
     results: list[dict[str, Any]] = []
 
-    for group_column in ["Gender", "age_group"]:
-        for group_value, group in audit_data.groupby(
-            group_column, observed=True, dropna=False
-        ):
+    # Gender audit, only when the source includes this column.
+    if "Gender" in audit_data.columns:
+        gender_groups = audit_data.groupby(
+            "Gender",
+            dropna=False,
+        )
+
+        for category, group in gender_groups:
             if len(group) < 20:
                 continue
 
-            group_actual = group["actual_no_show"].to_numpy()
-            group_predicted = group[
+            actual = group["no_show"].to_numpy()
+            prediction = group[
                 "predicted_no_show"
             ].to_numpy()
 
+            true_positive = int(
+                np.sum((actual == 1) & (prediction == 1))
+            )
+
+            actual_positive = int(
+                np.sum(actual == 1)
+            )
+
+            predicted_positive = int(
+                np.sum(prediction == 1)
+            )
+
             results.append(
                 {
-                    "Group": group_column,
-                    "Category": str(group_value),
+                    "Group": "Gender",
+                    "Category": str(category),
                     "Records": int(len(group)),
                     "Observed No-show Rate": float(
-                        np.mean(group_actual)
+                        np.mean(actual)
                     ),
                     "Predicted Positive Rate": float(
-                        np.mean(group_predicted)
+                        np.mean(prediction)
                     ),
-                    "Recall": float(
-                        recall_score(
-                            group_actual,
-                            group_predicted,
-                            zero_division=0,
-                        )
+                    "Recall": (
+                        true_positive / actual_positive
+                        if actual_positive > 0
+                        else 0.0
                     ),
-                    "Precision": float(
-                        precision_score(
-                            group_actual,
-                            group_predicted,
-                            zero_division=0,
-                        )
+                    "Precision": (
+                        true_positive / predicted_positive
+                        if predicted_positive > 0
+                        else 0.0
                     ),
                 }
             )
 
-    return pd.DataFrame(results)
+    # Age-band audit, only when usable age values exist.
+    if "Age" in audit_data.columns:
+        age = pd.to_numeric(
+            audit_data["Age"],
+            errors="coerce",
+        )
 
+        age = age.where(
+            (age >= 0) & (age <= 120)
+        )
 
-def predict_single_appointment(
-    model: Pipeline,
-    lead_days: float,
-    appointment_weekday: int,
-    scheduled_weekday: int,
-    appointment_month: int,
-    age: float,
-    scholarship: int,
-    hypertension: int,
-    diabetes: int,
-    alcoholism: int,
-    handicap: int,
-    sms_received: int,
-) -> float:
-    """Return a model probability for one hypothetical appointment.
+        audit_data["age_group"] = pd.cut(
+            age,
+            bins=[-1, 17, 29, 44, 59, 120],
+            labels=[
+                "0-17",
+                "18-29",
+                "30-44",
+                "45-59",
+                "60+",
+            ],
+        )
 
-    This is an educational scenario output, not a clinical
-    prediction or a decision about access to care.
-    """
-    row = pd.DataFrame(
-        [
-            {
-                "lead_days": lead_days,
-                "appointment_weekday": appointment_weekday,
-                "scheduled_weekday": scheduled_weekday,
-                "appointment_month": appointment_month,
-                "age": age,
-                "scholarship": scholarship,
-                "hypertension": hypertension,
-                "diabetes": diabetes,
-                "alcoholism": alcoholism,
-                "handicap": handicap,
-                "sms_received": sms_received,
-            }
+        age_groups = audit_data.dropna(
+            subset=["age_group"]
+        ).groupby(
+            "age_group",
+            observed=True,
+        )
+
+        for category, group in age_groups:
+            if len(group) < 20:
+                continue
+
+            actual = group["no_show"].to_numpy()
+            prediction = group[
+                "predicted_no_show"
+            ].to_numpy()
+
+            true_positive = int(
+                np.sum((actual == 1) & (prediction == 1))
+            )
+
+            actual_positive = int(
+                np.sum(actual == 1)
+            )
+
+            predicted_positive = int(
+                np.sum(prediction == 1)
+            )
+
+            results.append(
+                {
+                    "Group": "Age",
+                    "Category": str(category),
+                    "Records": int(len(group)),
+                    "Observed No-show Rate": float(
+                        np.mean(actual)
+                    ),
+                    "Predicted Positive Rate": float(
+                        np.mean(prediction)
+                    ),
+                    "Recall": (
+                        true_positive / actual_positive
+                        if actual_positive > 0
+                        else 0.0
+                    ),
+                    "Precision": (
+                        true_positive / predicted_positive
+                        if predicted_positive > 0
+                        else 0.0
+                    ),
+                }
+            )
+
+    return pd.DataFrame(
+        results,
+        columns=[
+            "Group",
+            "Category",
+            "Records",
+            "Observed No-show Rate",
+            "Predicted Positive Rate",
+            "Recall",
+            "Precision",
         ],
-        columns=MODEL_FEATURES,
     )
-
-    probability = model.predict_proba(row)[0, 1]
-
-    return float(probability)
